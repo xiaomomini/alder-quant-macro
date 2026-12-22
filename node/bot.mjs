@@ -2,6 +2,7 @@
 // Node 22+ standard library only. Live orders are tagged mf1.<commit8>.<n> and
 // written ahead to <STATE_DIR>/state.json so restarts never skip/reuse ids.
 
+import { writeSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
@@ -30,7 +31,16 @@ const MAX_PENDING = 100;
 
 function log(message) {
   const text = String(message).replace(/[\r\n]+/g, ' ');
-  process.stdout.write(`[${new Date().toISOString()}] ${text}\n`);
+  const line = `[${new Date().toISOString()}] ${text}\n`;
+  try {
+    writeSync(1, line);
+  } catch {
+    try {
+      process.stderr.write(line);
+    } catch {
+      // Ignore logging failures so a closed stdout never breaks trading.
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,16 +139,21 @@ function decideAction({ z, price, mean, samples = [], pos = {}, now = Date.now()
   const qty = parseDecimal(pos.qty, 0);
   const avgCost = parseDecimal(pos.avgCost, 0);
   if (qty > 0) {
-    if (!(avgCost > 0) || !(price > 0)) return { type: 'hold', reason: 'position-cost-unavailable' };
-    const ret = price / avgCost - 1;
     const openedAt = parseDecimal(pos.openedAt, now);
     const ageMin = Math.max(0, (now - openedAt) / 60_000);
     if (pos.purpose === 'maintenance') {
+      if (!(avgCost > 0) || !(price > 0)) {
+        if (ageMin >= params.maintenanceMaxHoldMin) return { type: 'sell', reason: 'maintenance-roundtrip', ret: 0, ageMin };
+        return { type: 'hold', reason: 'position-cost-unavailable' };
+      }
+      const ret = price / avgCost - 1;
       if (ret >= params.maintenanceTakeProfit || ret <= -params.maintenanceStopLoss || ageMin >= params.maintenanceMaxHoldMin) {
         return { type: 'sell', reason: 'maintenance-roundtrip', ret, ageMin };
       }
       return { type: 'hold', reason: 'maintenance-open', ret, ageMin };
     }
+    if (!(avgCost > 0) || !(price > 0)) return { type: 'hold', reason: 'position-cost-unavailable' };
+    const ret = price / avgCost - 1;
     if (ret <= -params.stopLoss) return { type: 'sell', reason: 'hard-stop', ret, ageMin };
     if (ret >= params.takeProfit) return { type: 'sell', reason: 'take-profit', ret, ageMin };
     if (ageMin > params.hardHoldMin) return { type: 'sell', reason: 'hard-time-stop', ret, ageMin };
@@ -395,6 +410,12 @@ async function initializeOrderCounter(config, state, stateFile) {
   if (config.counterReady) return;
   let maxSeen = 100;
   const oldPending = state.pending;
+  for (const item of oldPending) {
+    const match = CLIENT_ID_RE.exec(String(item.id ?? ''));
+    if (!match || match[1].toLowerCase() !== config.commit8) continue;
+    const pendingSeq = Number(match[2]);
+    if (Number.isSafeInteger(pendingSeq)) maxSeen = Math.max(maxSeen, pendingSeq);
+  }
   await paginateOrders(config, (order) => {
     const match = CLIENT_ID_RE.exec(String(order.client_order_id ?? ''));
     if (!match || match[1].toLowerCase() !== config.commit8) return;
@@ -435,10 +456,13 @@ async function initializeOrderCounter(config, state, stateFile) {
 }
 
 async function getOrderByClientId(config, id) {
-  const query = new URLSearchParams({ client_order_id: id, limit: '10' });
+  const query = new URLSearchParams({ status: 'all', client_order_id: id, limit: '10' });
   const response = await apiJson(config, `/v1/orders?${query}`);
-  const items = Array.isArray(response) ? response : response.items ?? (response.order ? [response.order] : []);
-  return items.find((item) => item.client_order_id === id) ?? null;
+  if (Array.isArray(response)) return response.find((item) => item.client_order_id === id) ?? null;
+  if (Array.isArray(response?.items)) return response.items.find((item) => item.client_order_id === id) ?? null;
+  if (response?.order) return response.order.client_order_id === id ? response.order : null;
+  if (response?.client_order_id === id) return response;
+  return null;
 }
 
 async function reconcilePending(config, state, stateFile) {
@@ -452,7 +476,9 @@ async function reconcilePending(config, state, stateFile) {
     }
     if (!order) {
       if (!pending.request) {
-        log(`unconfirmed order has no retry body id=${pending.id}`);
+        state.pending = state.pending.filter((item) => item.id !== pending.id);
+        await saveState(stateFile, state).catch((e) => log(`state save error: ${e.message}`));
+        log(`unconfirmed order absent at venue with no retry body id=${pending.id}; dropping pending`);
         continue;
       }
       // Write-ahead may have persisted an id whose POST never reached the venue.
@@ -576,7 +602,7 @@ function hasPending(state, symbol) {
 
 function normalizePositions(response, state, now) {
   const positions = new Map();
-  for (const raw of response.items ?? []) {
+  for (const raw of (Array.isArray(response) ? response : response?.items ?? [])) {
     const symbol = String(raw.symbol ?? '');
     const qty = parseDecimal(raw.qty, 0);
     const avgCost = parseDecimal(raw.avg_cost ?? raw.avg_price ?? raw.entry_price, 0);
@@ -692,6 +718,11 @@ async function placeSell(config, state, stateFile, symbol, position, meta, instr
   const value = truncateDecimal(qty, decimalPlacesOf(increment));
   if (!(Number(value) > 0)) {
     log(`skip sell ${symbol}: truncated quantity is zero`);
+    return false;
+  }
+  const minQty = parseDecimal(instrument?.min_qty, 0);
+  if (minQty > 0 && Number(value) < minQty) {
+    log(`skip sell ${symbol}: quantity ${value} below venue min_qty ${minQty}`);
     return false;
   }
   return makeOrder(config, state, stateFile, symbol, 'sell', { kind: 'qty', value }, reason);
@@ -914,25 +945,28 @@ async function cycle(config, state, stateFile) {
   // Activity floor: guarantee window fills/tag count during the final 12h.
   const maintenanceWindow = now >= WINDOW_END - 12 * 60 * 60 * 1000 && now < activeEnd;
   const maintenanceEntryOpen = maintenanceWindow && entriesOpen && !halted
-    && !belowCapitalFloor && !dailyHalted && !profitLocked;
+    && !belowCapitalFloor && !dailyHalted;
   const maintenanceOpen = state.pending.some((item) => item.purpose === 'maintenance' && item.side === 'buy')
     || [...positions.entries()].some(([symbol, position]) => position.qty > 0 && state.positionMeta[symbol]?.purpose === 'maintenance');
   if (maintenanceEntryOpen && !maintenanceOpen) {
     try {
       const activity = await getRaceActivity(config, now);
-      if (activity.fills < 10 || activity.tagged < 12) {
+      if (activity.fills < 10 || activity.tagged < 20) {
         const candidate = ['ALGO-USD', 'ADA-USD']
           .filter((symbol) => config.symbols.includes(symbol) && market.get(symbol))
+          .filter((symbol) => {
+            const position = positions.get(symbol);
+            return (!position || position.qty === 0) && !hasPending(state, symbol) && !orderedSymbols.has(symbol);
+          })
           .sort((a, b) => market.get(b).liquidity - market.get(a).liquidity)[0];
-        if (candidate && !hasPending(state, candidate) && !orderedSymbols.has(candidate)) {
+        if (candidate) {
           const data = market.get(candidate);
-          const position = positions.get(candidate) ?? { qty: 0, marketValue: 0 };
           const instrument = instruments.get(candidate);
           const grossRoom = equity * config.params.maxGrossFrac - gross;
           const maintenanceNotional = Number(truncateDecimal(Math.min(equity * 0.01, grossRoom), 2));
           const minQty = parseDecimal(instrument?.min_qty, 0);
           const withinEntryWindow = Date.now() < activeEnd - config.params.noEntryMin * 60_000;
-          if (instrument && instrument.tradable !== false && position.qty === 0 && withinEntryWindow
+          if (instrument && instrument.tradable !== false && withinEntryWindow
               && maintenanceNotional >= Math.max(25, minQty * data.price)) {
             log(`activity floor fills=${activity.fills} tagged=${activity.tagged}; maintenance entry ${candidate}`);
             await makeOrder(config, state, stateFile, candidate, 'buy', {
